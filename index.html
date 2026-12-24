@@ -421,7 +421,7 @@
                                 <td>
                                     <input type="radio" id="required" name="courseType" value="required"
                                         v-model="courseType" required>
-                                    <label for="required">必修课</label>
+                                    <label for="required">必修/限选课</label>
                                     <input type="radio" id="elective" name="courseType" value="elective"
                                         v-model="courseType" required>
                                     <label for="elective">任选课</label>
@@ -817,6 +817,13 @@
                         if (data.result === '识别中...') {
                             this.manualCaptcha = '';
                         }
+                    } else if (data.command === 'error') {
+                        this.isRunning = false;
+                        if (this.timerState === 'running') {
+                            this.timerFinish();
+                        }
+                        this.messages.push(data);
+                        this.scrollToTopIfAtTop();
                     } else if (data.command === 'finished' || data.command === 'Python error') {
                         this.isRunning = false;
                         // 停止时已由 stopProcess 主动 timerPause；

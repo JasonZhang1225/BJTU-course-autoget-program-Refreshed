@@ -1,6 +1,7 @@
 # coding=utf-8
 import asyncio
 import base64
+import html
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import time
 import traceback
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, Generator, List, Union
+from typing import Any, Dict, Generator, List, Optional, Union
 from urllib import parse
 
 import onnxruntime
@@ -23,6 +24,50 @@ from PIL import Image
 
 onnxruntime.set_default_logger_severity(3)
 warnings.filterwarnings("ignore")
+
+
+class LoginError(Exception):
+    """登录流程中的可预期错误，显示给用户时不附带内部堆栈。"""
+
+
+def extract_login_failure_reason(text: str) -> Optional[str]:
+    """从 CAS 登录失败页面提取简洁、可读的失败原因。"""
+    plain_text = html.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+    plain_text = re.sub(r"\s+", " ", plain_text).strip()
+
+    patterns = [
+        (
+            r"(?:用户名|用户|账号|学号).{0,12}(?:或|、|/).{0,12}密码.{0,12}"
+            r"(?:错误|不正确|无效)",
+            "账号或密码错误",
+        ),
+        (r"密码.{0,10}(?:错误|不正确|无效)", "密码错误"),
+        (r"验证码.{0,10}(?:错误|不正确|无效)", "验证码错误"),
+        (
+            r"(?:用户名|用户|账号|学号).{0,10}(?:不存在|禁用|锁定)",
+            "账号不存在或已被禁用",
+        ),
+    ]
+    for pattern, reason in patterns:
+        if re.search(pattern, plain_text, flags=re.IGNORECASE):
+            return reason
+
+    if re.search(r"(?:invalid credentials|invalid password|incorrect password)", plain_text, re.I):
+        return "账号或密码错误"
+    return None
+
+
+def require_redirect_url(response: requests.Response, stage: str) -> str:
+    """读取重定向地址，避免把缺失的 Location 拼接成 NoneType 错误。"""
+    location = response.headers.get("Location")
+    if not location:
+        reason = extract_login_failure_reason(response.text)
+        if reason:
+            raise LoginError(reason)
+        raise LoginError(
+            f"{stage}失败：服务器未返回登录跳转（HTTP {response.status_code}）"
+        )
+    return parse.urljoin(response.url, location)
 
 
 class DdddOcr(object):
@@ -204,7 +249,7 @@ class CourseGrabber:
         self.last_quotas: Dict[str, int] = {}
         self.manual_captcha_queue: asyncio.Queue = asyncio.Queue()
 
-    async def login(self, send) -> None:
+    async def login(self, send) -> bool:
         """登录获取会话。send 是一个 async 回调，用于把消息发给前端。
         不用 async generator，避免耗尽/清理时在某些环境下卡死。"""
         async def emit(msg):
@@ -236,9 +281,13 @@ class CourseGrabber:
             await emit({"command": "登录", "std": f"{self.username}, 登录成功!"})
             self.cookie = self.session.cookies.get_dict()
             await emit({"command": "登录", "std": "登录成功"})
+            return True
+        except LoginError as e:
+            await emit({"command": "error", "error": f"登录失败: {e}"})
+            return False
         except requests.exceptions.RequestException as e:
             await emit({"command": "error", "error": f"登录失败: 网络请求失败: {str(e)}"})
-            return
+            return False
         except Exception as e:
             # 遍历到最内层栈帧，给出真正出错的函数名和行号
             tb = e.__traceback__
@@ -255,17 +304,16 @@ class CourseGrabber:
                     f"{traceback.format_exc()}"
                 ),
             })
-            return
-            return
+            return False
 
     def _get_initial_page(self, session: requests.Session) -> requests.Response:
         """获取初始登录页面"""
         response = session.get(
             "https://mis.bjtu.edu.cn/auth/sso/?next=/", allow_redirects=False
         )
-        url = response.headers.get("Location")
+        url = require_redirect_url(response, "获取统一认证入口")
         response = session.get(url, allow_redirects=False)
-        url = "https://cas.bjtu.edu.cn" + response.headers.get("Location")
+        url = require_redirect_url(response, "获取 CAS 登录页")
         return session.get(url, allow_redirects=False)
 
     def _extract_login_info(self, text: str) -> Dict[str, str]:
@@ -347,18 +395,18 @@ class CourseGrabber:
 
     def _handle_redirects(self, session: requests.Session, response: requests.Response):
         """处理登录后的重定向"""
-        url = "https://cas.bjtu.edu.cn" + response.headers.get("Location")
+        url = require_redirect_url(response, "登录")
         response = session.get(url, allow_redirects=False)
 
         session.headers.update({"authority": "mis.bjtu.edu.cn"})
-        url = response.headers.get("Location")
+        url = require_redirect_url(response, "MIS 单点登录")
         session.get(url, allow_redirects=False)
 
         response = session.get("https://mis.bjtu.edu.cn/module/module/10/")
         forms = re.findall(r"<form action=\"(.*?)\"", response.text)
         if not forms:
             snippet = response.text[:300]
-            raise Exception(
+            raise LoginError(
                 f"登录后重定向失败：在 mis.bjtu.edu.cn/module/module/10/ 页面未找到 <form> "
                 f"(HTTP {response.status_code})，可能未真正登录成功。页面片段: {snippet!r}"
             )
@@ -783,17 +831,39 @@ class CourseGrabber:
                 teacher_column = 6
             else:
                 raise Exception("课程类型不正确")
-            response = self.session.get(url)
+            if self.config.course_type == "elective":
+                # 任选课未开放时，教务系统会把旧的 iframe 接口 302 到普通选课页。
+                # 不跟随这个重定向，否则会把“必修/限选”页面误当成任选课表。
+                response = self.session.get(url, allow_redirects=False)
+                if response.is_redirect:
+                    target = parse.urljoin(response.url, response.headers.get("Location", ""))
+                    if target.rstrip("/") == (
+                        "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects"
+                    ):
+                        raise Exception(
+                            "当前阶段未开放任选课：教务系统将任选课请求重定向到必修/限选选课页，"
+                            "请等待任选课开放后再重试。"
+                        )
+                    if re.search(r"/(?:auth|login|sso)(?:/|$)", target, re.I):
+                        raise Exception("登录会话已失效，请重新登录后再试。")
+                    raise Exception(f"任选课页面被重定向到 {target}，当前阶段可能未开放任选课。")
+            else:
+                response = self.session.get(url)
             soup = BeautifulSoup(response.text, "html.parser")
 
             tables = soup.find_all("table")
             if not tables or len(tables) < table_id + 1:
                 snippet = response.text[:400]
+                phase_hint = (
+                    "当前阶段可能未开放任选课，或任选课页面结构已变。"
+                    if self.config.course_type == "elective"
+                    else "可能未进入选课阶段或页面结构已变。"
+                )
                 raise Exception(
                     f"获取课程列表失败：{self.config.course_type} 课页面未找到表格 "
                     f"(URL={url}, HTTP {response.status_code}, "
                     f"找到 {len(tables)} 个 table，需要第 {table_id} 个)。"
-                    f"可能未进入选课阶段或页面结构已变。页面片段: {snippet!r}"
+                    f"{phase_hint} 页面片段: {snippet!r}"
                 )
             courses = []
 
@@ -912,9 +982,19 @@ class WebSocketServer:
         async def _send(msg):
             await websocket.send(json.dumps(msg))
         try:
-            await grabber.login(_send)
+            login_succeeded = await grabber.login(_send)
         except Exception as e:
             print(f"登录阶段异常: {e}", flush=True)
+            login_succeeded = False
+
+        if not login_succeeded:
+            grabber.stop()
+            if not websocket.closed:
+                await websocket.send(
+                    json.dumps({"command": "finished", "std": "登录失败，任务已结束"})
+                )
+            return
+
         while grabber.running and not websocket.closed:
             async for result in grabber.grab_course():
                 await websocket.send(json.dumps(result))

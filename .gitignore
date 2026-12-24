@@ -14,3 +14,9 @@ build/
 
 # 与 yarn.lock 重复，用 yarn 时不需要 package-lock.json
 package-lock.json
+
+# 本地私有配置与构建产物
+UserInfo.json
+bjtupythonstub-mac
+dist-fixed/
+outputs/
