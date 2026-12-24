@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import json
 import pathlib
+import ssl
 import sys
 import types
 import unittest
@@ -790,6 +792,22 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(courses1), 1)
         self.assertEqual(len(courses2), 1)
         self.assertEqual(sess.cross_calls, 1)
+
+    def test_system_ssl_context_includes_geotrust_intermediate(self):
+        pem = login_module._GEOTRUST_G2_TLS_CN_2022_CA1_PEM
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        self.assertEqual(
+            hashlib.sha256(der).hexdigest().upper(),
+            "05DC9EDC0FDDFA975A1432EF806EC780078B5362AD45AF76DB15C907630DB25D",
+        )
+        ctx = login_module._build_system_ssl_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertGreater(ctx.cert_store_stats()["x509_ca"], 1)
+
+        empty_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        empty_ctx.load_verify_locations(cadata=pem)
+        self.assertEqual(empty_ctx.cert_store_stats()["x509_ca"], 1)
 
 
 if __name__ == "__main__":
