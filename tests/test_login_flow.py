@@ -557,6 +557,240 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg.model_path, "")
         self.assertEqual(cfg.course_list, ["网球 07", "高数"])
 
+    def test_cross_courses_parse_and_redirect_handling(self):
+        cross_html = """
+        <table>
+          <tr><th>选择</th><th>原定学期</th><th>课程</th><th>余量</th><th>学分</th><th>属性/类型</th><th>上课教师</th><th>时间地点</th><th>限选说明</th></tr>
+          <tr><td><input type="checkbox" name="checkboxs" value="169848"></td><td>2027-2028-2</td><td>M302008B:计算机网络原理 02 计算机学院</td><td>28</td><td>4.0</td><td>必修/考试</td><td>陆杨</td><td>周五</td><td>说明</td></tr>
+          <tr><td>已选</td><td>2027-2028-2</td><td>M202012B:工程经济与项目管理 02 计算机学院</td><td>0</td><td>1.0</td><td>必修/考查</td><td>张骏温</td><td>周一</td><td>说明</td></tr>
+          <tr><td><input type="checkbox" disabled value="169999"></td><td>2027-2028-2</td><td>M302008B:计算机网络原理 03 计算机学院</td><td>0</td><td>4.0</td><td>必修/考试</td><td>刘强</td><td>周三</td><td>说明</td></tr>
+        </table>
+        """
+
+        class CrossSession:
+            def get(self, url, **kwargs):
+                self.url = url
+                self.kwargs = kwargs
+                return FakeResponse(url, text=cross_html)
+
+        grabber = make_grabber(CrossSession())
+        grabber.config.course_type = "cross"
+        grabber.config.course_list = ["计算机网络原理", "工程经济与项目管理"]
+        courses = grabber.get_available_courses()
+        self.assertFalse(grabber.session.kwargs["allow_redirects"])
+        self.assertIn("iframe=cross", grabber.session.url)
+        self.assertEqual(len(courses), 3)
+        self.assertEqual(courses[0]["id"], "169848")
+        self.assertEqual(courses[0]["number"], "28")
+        self.assertEqual(courses[0]["teacher"], "陆杨")
+        self.assertEqual(courses[1]["id"], "已选")
+        self.assertEqual(courses[2]["id"], "不可选")
+
+        redirect_session = QueueSession(
+            [
+                FakeResponse(
+                    "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=load&iframe=cross&page=1&perpage=1000",
+                    status_code=302,
+                    headers={"Location": "/course_selection/courseselecttask/selects/"},
+                )
+            ]
+        )
+        grabber2 = make_grabber(redirect_session)
+        grabber2.config.course_type = "cross"
+        grabber2.config.course_list = ["计算机网络原理"]
+        with self.assertRaisesRegex(Exception, "当前阶段未开放跨年级选课"):
+            grabber2.get_available_courses()
+
+    def test_restudy_skips_empty_placeholder_and_parses_tab(self):
+        empty_html = """
+        <table><tr><td>已选</td></tr></table>
+        <table><tr><td>必修</td></tr></table>
+        <div id="restudy"><table>
+          <tr><th>选择</th><th>课程</th><th>课余量</th><th>学分</th><th>属性</th><th>类型</th><th>教师</th><th>时间</th><th>说明</th></tr>
+          <tr><td colspan="9">暂无课程!</td></tr>
+        </table></div>
+        """
+        grabber = make_grabber(QueueSession([FakeResponse("https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects/", text=empty_html)]))
+        grabber.config.course_type = "restudy"
+        grabber.config.course_list = ["高数"]
+        self.assertEqual(grabber.get_available_courses(), [])
+
+        non_empty_html = empty_html.replace(
+            '<tr><td colspan="9">暂无课程!</td></tr>',
+            '<tr><td><input type="checkbox" value="200001"></td><td>A100001B:高数 01</td><td>3</td><td>4.0</td><td>重修</td><td>考试</td><td>赵老师</td><td>周一</td><td></td></tr>',
+        )
+        grabber2 = make_grabber(QueueSession([FakeResponse("https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects/", text=non_empty_html)]))
+        grabber2.config.course_type = "restudy"
+        grabber2.config.course_list = ["高数"]
+        courses = grabber2.get_available_courses()
+        self.assertEqual(len(courses), 1)
+        self.assertEqual(courses[0]["id"], "200001")
+        self.assertEqual(courses[0]["number"], "3")
+        self.assertEqual(courses[0]["teacher"], "赵老师")
+
+    async def test_submit_course_includes_is_cross_flag(self):
+        class RefreshResp:
+            status_code = 200
+            content = b'{"key":"k1"}'
+
+            def json(self):
+                return {"key": "k1"}
+
+        class ImgResp:
+            status_code = 200
+            headers = {"Content-Type": "image/png"}
+            content = b"\x89PNG\r\n\x1a\n123"
+
+        session = QueueSession(
+            [
+                RefreshResp(),
+                ImgResp(),
+                FakeResponse(
+                    "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=submit",
+                    status_code=200,
+                ),
+                FakeResponse(
+                    "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects/",
+                    text='message += "选课成功！<br/>";',
+                ),
+            ]
+        )
+        grabber = make_grabber(session)
+        grabber.config.course_type = "cross"
+        original_ocr = login_module.qwen_ocr
+        login_module.qwen_ocr = lambda *_args, **_kwargs: {
+            "success": True,
+            "result": "安全",
+        }
+        try:
+            events = [ev async for ev in grabber.submit_course("169848", "计算机网络原理 02")]
+        finally:
+            login_module.qwen_ocr = original_ocr
+
+        post_method, post_url, post_kwargs = session.requests[2]
+        self.assertEqual(post_method, "POST")
+        self.assertIn("action=submit", post_url)
+        self.assertIn("is_cross=true", post_kwargs["data"])
+        self.assertIn("checkboxs=169848", post_kwargs["data"])
+        self.assertTrue(any(e.get("command") == "grab-success" for e in events))
+
+    async def test_auto_mode_merges_tabs_dedupes_and_submits_per_course_source(self):
+        selects_html = """
+        <table><tr><td>已选</td></tr></table>
+        <table>
+          <tr><th>选择</th><th>课程</th><th>课余量</th><th>学分</th><th>属性</th><th>类型</th><th>教师</th><th>时间</th><th>说明</th></tr>
+          <tr><td><input type="checkbox" value="168059"></td><td>C312018B:口译 03</td><td>4</td><td>2.0</td><td>限选</td><td>考试</td><td>李婉玉</td><td>周一</td><td></td></tr>
+        </table>
+        <div id="restudy"><table>
+          <tr><th>选择</th><th>课程</th><th>课余量</th><th>学分</th><th>属性</th><th>类型</th><th>教师</th><th>时间</th><th>说明</th></tr>
+          <tr><td><input type="checkbox" value="200001"></td><td>A100001B:高数 01</td><td>2</td><td>4.0</td><td>重修</td><td>考试</td><td>赵老师</td><td>周二</td><td></td></tr>
+        </table></div>
+        """
+        cross_html = """
+        <table>
+          <tr><th>选择</th><th>原定学期</th><th>课程</th><th>余量</th><th>学分</th><th>属性/类型</th><th>上课教师</th><th>时间地点</th><th>限选说明</th></tr>
+          <tr><td><input type="checkbox" value="169855"></td><td>2027-2028-2</td><td>M302009B:数据库系统原理 02</td><td>22</td><td>4.0</td><td>必修/考试</td><td>林友芳</td><td>周五</td><td></td></tr>
+          <tr><td><input type="checkbox" value="168059"></td><td>2026-2027-2</td><td>C312018B:口译 03</td><td>4</td><td>2.0</td><td>限选/考试</td><td>李婉玉</td><td>周一</td><td></td></tr>
+        </table>
+        """
+
+        class AutoSession:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                if "iframe=cross" in url:
+                    return FakeResponse(url, text=cross_html)
+                return FakeResponse(url, text=selects_html)
+
+        grabber = make_grabber(AutoSession())
+        grabber.config.course_type = "auto"
+        grabber.config.course_list = ["口译 03", "高数 01", "数据库系统原理 02"]
+        courses = grabber.get_available_courses()
+        by_id = {c["id"]: c for c in courses}
+        self.assertEqual(len(courses), 3)
+        self.assertEqual(by_id["168059"]["source"], "required")
+        self.assertEqual(by_id["200001"]["source"], "restudy")
+        self.assertEqual(by_id["169855"]["source"], "cross")
+
+        # 确认 auto 模式下 submit_course 按 course_source 决定是否带 is_cross=true
+        class RefreshResp:
+            status_code = 200
+            content = b'{"key":"k1"}'
+
+            def json(self):
+                return {"key": "k1"}
+
+        class ImgResp:
+            status_code = 200
+            headers = {"Content-Type": "image/png"}
+            content = b"\x89PNG\r\n\x1a\n123"
+
+        original_ocr = login_module.qwen_ocr
+        login_module.qwen_ocr = lambda *_args, **_kwargs: {
+            "success": True,
+            "result": "安全",
+        }
+        try:
+            for cid, source, expect_cross in (
+                ("168059", "required", False),
+                ("169855", "cross", True),
+            ):
+                sess = QueueSession(
+                    [
+                        RefreshResp(),
+                        ImgResp(),
+                        FakeResponse(
+                            "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=submit"
+                        ),
+                        FakeResponse(
+                            "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects/",
+                            text='message += "选课成功！<br/>";',
+                        ),
+                    ]
+                )
+                g = make_grabber(sess)
+                g.config.course_type = "auto"
+                _ = [ev async for ev in g.submit_course(cid, "test", course_source=source)]
+                post_data = sess.requests[2][2]["data"]
+                self.assertEqual("is_cross=true" in post_data, expect_cross)
+        finally:
+            login_module.qwen_ocr = original_ocr
+
+    def test_auto_mode_skips_closed_cross_tab(self):
+        selects_html = """
+        <table><tr><td>已选</td></tr></table>
+        <table>
+          <tr><th>选择</th><th>课程</th><th>课余量</th><th>学分</th><th>属性</th><th>类型</th><th>教师</th><th>时间</th><th>说明</th></tr>
+          <tr><td><input type="checkbox" value="168059"></td><td>C312018B:口译 03</td><td>4</td><td>2.0</td><td>限选</td><td>考试</td><td>李婉玉</td><td>周一</td><td></td></tr>
+        </table>
+        """
+
+        class ClosedCrossSession:
+            def __init__(self):
+                self.cross_calls = 0
+
+            def get(self, url, **kwargs):
+                if "iframe=cross" in url:
+                    self.cross_calls += 1
+                    return FakeResponse(
+                        url,
+                        status_code=302,
+                        headers={"Location": "/course_selection/courseselecttask/selects/"},
+                    )
+                return FakeResponse(url, text=selects_html)
+
+        sess = ClosedCrossSession()
+        grabber = make_grabber(sess)
+        grabber.config.course_type = "auto"
+        grabber.config.course_list = ["口译 03"]
+        courses1 = grabber.get_available_courses()
+        courses2 = grabber.get_available_courses()
+        self.assertEqual(len(courses1), 1)
+        self.assertEqual(len(courses2), 1)
+        self.assertEqual(sess.cross_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

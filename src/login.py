@@ -590,6 +590,7 @@ class CourseGrabber:
         self.manual_captcha_queue: asyncio.Queue = asyncio.Queue()
         self.captcha_mode: str = "course"
         self.sso_captcha_required: bool = False
+        self._cross_unavailable_until: float = 0.0
 
     def _clear_manual_captcha_queue(self) -> None:
         while not self.manual_captcha_queue.empty():
@@ -979,11 +980,18 @@ class CourseGrabber:
             yield {"command": "error", "std": f"抢课过程发生错误: {str(e)}"}
             return
 
-    async def submit_course(self, course_id: str, course_name: str = ""):
+    async def submit_course(
+        self,
+        course_id: str,
+        course_name: str = "",
+        course_source: Optional[str] = None,
+    ):
         """提交选课请求（Qwen OCR + 手动竞速；验证码错误时刷新重试一次）
 
         course_name 用于 grab-success / grab-failed 消息，让前端定位看板行。
+        course_source 用于自动识别模式下按单门课程来源决定是否携带 is_cross=true。
         """
+        effective_source = course_source or self.config.course_type
         BASE_HEADERS = {
             "accept": "*/*",
             "origin": "https://aa.bjtu.edu.cn",
@@ -1092,10 +1100,21 @@ class CourseGrabber:
                     "source": result.get("source", ""),
                 }
 
-                payload = f"checkboxs={course_id}&hashkey={key}&answer={parse.quote(answer)}"
-                self.session.headers.update(
-                    {"content-type": "application/x-www-form-urlencoded"}
-                )
+                payload_parts = [f"checkboxs={course_id}"]
+                if effective_source == "cross":
+                    payload_parts.append("is_cross=true")
+                payload_parts.append(f"hashkey={key}")
+                payload_parts.append(f"answer={parse.quote(answer)}")
+                payload = "&".join(payload_parts)
+                submit_headers = {
+                    "content-type": "application/x-www-form-urlencoded",
+                }
+                if effective_source == "cross":
+                    submit_headers["referer"] = (
+                        "https://aa.bjtu.edu.cn/course_selection/courseselecttask/"
+                        "selects_action/?action=load&iframe=cross"
+                    )
+                self.session.headers.update(submit_headers)
                 response = await asyncio.to_thread(
                     self.session.post,
                     "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=submit",
@@ -1308,12 +1327,20 @@ class CourseGrabber:
                 self.last_quotas[course_id] = curr
 
             # 尝试选课
+            source_labels = {
+                "required": "必修/限选",
+                "restudy": "重修",
+                "cross": "跨年级",
+                "elective": "任选",
+            }
             for course in available_courses:
                 if int(course["number"]) > 0:
                     course_name = re.sub(r"\s+", " ", course["name"].strip())
+                    source = course.get("source") or self.config.course_type
+                    source_tag = f"[{source_labels.get(source, source)}] "
                     yield {
                         "command": "抢课",
-                        "std": f"正在抢课，{course_name}, "
+                        "std": f"正在抢课，{source_tag}{course_name}, "
                         f"{course['teacher']}, {course['number']}",
                     }
 
@@ -1321,96 +1348,194 @@ class CourseGrabber:
                     if self.config.monitor_only:
                         yield {
                             "command": "监控",
-                            "std": f"检测到余量 {course_name} {course['number']}，监控模式未提交",
+                            "std": f"检测到余量 {source_tag}{course_name} {course['number']}，监控模式未提交",
                         }
                         continue
 
                     # 提交选课
-                    async for result in self.submit_course(course["id"], course_name):
+                    async for result in self.submit_course(
+                        course["id"], course_name, course_source=source
+                    ):
                         yield result
 
         except Exception as e:
             # 保留原始异常信息，不再用模糊的 (msg, {line}, {func}) 覆盖
             raise
 
+    def _parse_course_table(
+        self,
+        target_table,
+        name_column: int,
+        number_column: int,
+        teacher_column: int,
+        source: str,
+    ) -> List[Dict[str, str]]:
+        courses: List[Dict[str, str]] = []
+        min_cols = max(name_column, number_column, teacher_column) + 1
+        for row in target_table.find_all("tr"):
+            cols = row.find_all("td")
+            if len(cols) < min_cols:
+                continue
+
+            checkbox_el = cols[0].find("input")
+            if not checkbox_el:
+                checkbox = cols[0].text.strip()
+            elif checkbox_el.has_attr("disabled"):
+                checkbox = cols[0].text.strip() or "不可选"
+            else:
+                checkbox = checkbox_el.get("value", "").strip()
+
+            course = {
+                "id": checkbox,
+                "name": cols[name_column].text.strip().replace("\n", " "),
+                "number": cols[number_column].text.strip(),
+                "teacher": cols[teacher_column].text.strip(),
+                "source": source,
+            }
+            if self._check_course_valid(course):
+                courses.append(course)
+        return courses
+
+    def _fetch_iframe_courses(
+        self,
+        url: str,
+        type_label: str,
+        source: str,
+    ) -> List[Dict[str, str]]:
+        # 未开放时，教务系统会把 iframe 接口 302 到普通选课页。
+        # 不跟随重定向，避免把“必修/限选”页面误当成任选/跨年级课表。
+        response = self.session.get(url, allow_redirects=False)
+        if response.is_redirect:
+            target = parse.urljoin(
+                response.url, response.headers.get("Location", "")
+            )
+            if target.rstrip("/") == (
+                "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects"
+            ):
+                raise Exception(
+                    f"当前阶段未开放{type_label}：教务系统将{type_label}请求重定向到必修/限选选课页，"
+                    f"请等待{type_label}开放后再重试。"
+                )
+            if re.search(r"/(?:auth|login|sso)(?:/|$)", target, re.I):
+                raise Exception("登录会话已失效，请重新登录后再试。")
+            raise Exception(
+                f"{type_label}页面被重定向到 {target}，当前阶段可能未开放{type_label}。"
+            )
+        soup = BeautifulSoup(response.text, "html.parser")
+        tables = soup.find_all("table")
+        if not tables:
+            raise Exception(
+                f"获取课程列表失败：{source} 课页面未找到表格 "
+                f"(URL={url}, HTTP {response.status_code}, "
+                f"找到 0 个 table，需要第 0 个)。"
+                f"当前阶段可能未开放{type_label}，或{type_label}页面结构已变。"
+                f" 页面片段: {response.text[:400]!r}"
+            )
+        return self._parse_course_table(tables[0], 2, 3, 6, source)
+
+    def _dedupe_courses(self, courses: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        deduped: List[Dict[str, str]] = []
+        seen_ids = set()
+        seen_selected_names = set()
+        for course in courses:
+            cid = course["id"]
+            if cid == "已选":
+                norm_name = re.sub(r"\s+", " ", course["name"].strip())
+                if norm_name in seen_selected_names:
+                    continue
+                seen_selected_names.add(norm_name)
+                deduped.append(course)
+                continue
+            if cid and cid.isdigit():
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+            deduped.append(course)
+        return deduped
+
     def get_available_courses(self) -> List[Dict[str, str]]:
         """获取可选课程列表"""
         try:
+            selects_url = (
+                "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects/"
+            )
+            cross_url = "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=load&iframe=cross&page=1&perpage=1000"
+            elective_url = "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=load&iframe=school&page=1&perpage=1000"
+
+            if self.config.course_type == "auto":
+                # 自动识别：一次拉取 selects/（同时含必修/限选与重修）+ 跨年级表（若开放）。
+                # 每门课各自保留 source，提交时仅对跨年级课程携带 is_cross=true。
+                response = self.session.get(selects_url)
+                soup = BeautifulSoup(response.text, "html.parser")
+                tables = soup.find_all("table")
+                if not tables or len(tables) < 2:
+                    raise Exception(
+                        f"获取课程列表失败：auto 课页面未找到表格 "
+                        f"(URL={selects_url}, HTTP {response.status_code}, "
+                        f"找到 {len(tables)} 个 table，需要第 1 个)。"
+                        f"可能未进入选课阶段或页面结构已变。 页面片段: {response.text[:400]!r}"
+                    )
+                courses: List[Dict[str, str]] = []
+                courses.extend(self._parse_course_table(tables[1], 1, 2, 6, "required"))
+
+                restudy_table = soup.select_one("#restudy table")
+                if restudy_table is None and len(tables) >= 3:
+                    restudy_table = tables[2]
+                if restudy_table is not None:
+                    courses.extend(
+                        self._parse_course_table(restudy_table, 1, 2, 6, "restudy")
+                    )
+
+                now = time.monotonic()
+                if now >= getattr(self, "_cross_unavailable_until", 0.0):
+                    try:
+                        courses.extend(
+                            self._fetch_iframe_courses(cross_url, "跨年级选课", "cross")
+                        )
+                    except Exception as cross_err:
+                        err_msg = str(cross_err)
+                        if "登录会话已失效" in err_msg:
+                            raise
+                        # 跨年级未开放时本轮跳过，60 秒后再重试探测，避免每 2 秒无意义请求
+                        if "未开放跨年级选课" in err_msg:
+                            self._cross_unavailable_until = now + 60.0
+                        else:
+                            print(f"[警告] 自动模式拉取跨年级课表失败: {err_msg}")
+                return self._dedupe_courses(courses)
+
             if self.config.course_type == "required":
-                url = (
-                    "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects/"
-                )
+                url = selects_url
                 table_id = 1
-                name_column = 1
-                number_column = 2
-                teacher_column = 6
+                target_selector = None
+            elif self.config.course_type == "restudy":
+                url = selects_url
+                table_id = 2
+                target_selector = "#restudy table"
+            elif self.config.course_type == "cross":
+                return self._fetch_iframe_courses(cross_url, "跨年级选课", "cross")
             elif self.config.course_type == "elective":
-                url = "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects_action/?action=load&iframe=school&page=1&perpage=1000"
-                table_id = 0
-                name_column = 2
-                number_column = 3
-                teacher_column = 6
+                return self._fetch_iframe_courses(elective_url, "任选课", "elective")
             else:
                 raise Exception("课程类型不正确")
-            if self.config.course_type == "elective":
-                # 任选课未开放时，教务系统会把旧的 iframe 接口 302 到普通选课页。
-                # 不跟随这个重定向，否则会把“必修/限选”页面误当成任选课表。
-                response = self.session.get(url, allow_redirects=False)
-                if response.is_redirect:
-                    target = parse.urljoin(response.url, response.headers.get("Location", ""))
-                    if target.rstrip("/") == (
-                        "https://aa.bjtu.edu.cn/course_selection/courseselecttask/selects"
-                    ):
-                        raise Exception(
-                            "当前阶段未开放任选课：教务系统将任选课请求重定向到必修/限选选课页，"
-                            "请等待任选课开放后再重试。"
-                        )
-                    if re.search(r"/(?:auth|login|sso)(?:/|$)", target, re.I):
-                        raise Exception("登录会话已失效，请重新登录后再试。")
-                    raise Exception(f"任选课页面被重定向到 {target}，当前阶段可能未开放任选课。")
-            else:
-                response = self.session.get(url)
+
+            response = self.session.get(url)
             soup = BeautifulSoup(response.text, "html.parser")
-
+            target_table = soup.select_one(target_selector) if target_selector else None
             tables = soup.find_all("table")
-            if not tables or len(tables) < table_id + 1:
-                snippet = response.text[:400]
-                phase_hint = (
-                    "当前阶段可能未开放任选课，或任选课页面结构已变。"
-                    if self.config.course_type == "elective"
-                    else "可能未进入选课阶段或页面结构已变。"
-                )
-                raise Exception(
-                    f"获取课程列表失败：{self.config.course_type} 课页面未找到表格 "
-                    f"(URL={url}, HTTP {response.status_code}, "
-                    f"找到 {len(tables)} 个 table，需要第 {table_id} 个)。"
-                    f"{phase_hint} 页面片段: {snippet!r}"
-                )
-            courses = []
+            if target_table is None:
+                if not tables or len(tables) < table_id + 1:
+                    snippet = response.text[:400]
+                    raise Exception(
+                        f"获取课程列表失败：{self.config.course_type} 课页面未找到表格 "
+                        f"(URL={url}, HTTP {response.status_code}, "
+                        f"找到 {len(tables)} 个 table，需要第 {table_id} 个)。"
+                        f"可能未进入选课阶段或页面结构已变。 页面片段: {snippet!r}"
+                    )
+                target_table = tables[table_id]
 
-            for row in tables[table_id].find_all("tr"):
-                cols = row.find_all("td")
-                if not cols:
-                    continue
-
-                checkbox = cols[0].find("input")
-                if not checkbox:
-                    checkbox = cols[0].text.strip()
-                else:
-                    checkbox = checkbox["value"]
-
-                course = {
-                    "id": checkbox,
-                    "name": cols[name_column].text.strip().replace("\n", " "),
-                    "number": cols[number_column].text.strip(),
-                    "teacher": cols[teacher_column].text.strip(),
-                }
-
-                # 检查是否符合选课条件
-                if self._check_course_valid(course):
-                    courses.append(course)
-
-            return courses
+            return self._parse_course_table(
+                target_table, 1, 2, 6, self.config.course_type
+            )
 
         except Exception as e:
             # 保留原始异常信息，不再用模糊的 (msg, {line}, {func}) 覆盖

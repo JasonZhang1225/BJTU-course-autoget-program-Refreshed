@@ -419,9 +419,18 @@
                             <tr>
                                 <td>课程类型：</td>
                                 <td>
+                                    <input type="radio" id="auto" name="courseType" value="auto"
+                                        v-model="courseType" required>
+                                    <label for="auto">自动（本学期+重修+跨年级）</label>
                                     <input type="radio" id="required" name="courseType" value="required"
                                         v-model="courseType" required>
                                     <label for="required">必修/限选课</label>
+                                    <input type="radio" id="restudy" name="courseType" value="restudy"
+                                        v-model="courseType" required>
+                                    <label for="restudy">重修课</label>
+                                    <input type="radio" id="cross" name="courseType" value="cross"
+                                        v-model="courseType" required>
+                                    <label for="cross">跨年级选课</label>
                                     <input type="radio" id="elective" name="courseType" value="elective"
                                         v-model="courseType" required>
                                     <label for="elective">任选课</label>
