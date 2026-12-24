@@ -468,7 +468,7 @@ def qwen_ocr(img: bytes, api_key: str, base_url: str) -> dict:
     data_url = f"data:image/png;base64,{b64}"
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
     payload = {
-        "model": "qwen-vl-ocr-latest",
+        "model": "qwen-vl-ocr",
         "messages": [
             {
                 "role": "user",
