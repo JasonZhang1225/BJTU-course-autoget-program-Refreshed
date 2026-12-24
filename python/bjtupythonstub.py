@@ -16,12 +16,15 @@ from dataclasses import dataclass
 from typing import Any, Dict, Generator, List, Union
 from urllib import parse
 
-import onnxruntime
 import requests
 import websockets
 from bs4 import BeautifulSoup
-from numpy import array, expand_dims, float32
-from PIL import Image
+try:
+    import onnxruntime
+    from numpy import array, expand_dims, float32
+    from PIL import Image
+except ImportError:
+    pass
 
 
 class GracefulExit(SystemExit):

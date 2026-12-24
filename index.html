@@ -568,10 +568,11 @@
                     <tr>
                         <td>手动输入验证码</td>
                         <td>
-                            <input type="text" id="manual-captcha" v-model="manualCaptcha" maxlength="2"
-                                placeholder="两个汉字" />
+                            <input type="text" id="manual-captcha" v-model="manualCaptcha"
+                                :maxlength="captchaMode === 'sso' ? 12 : 2"
+                                :placeholder="captchaMode === 'sso' ? '字母数字验证码' : '两个汉字'" />
                             <button @click="submitManualCaptcha"
-                                :disabled="!manualCaptcha || manualCaptcha.length !== 2">提交</button>
+                                :disabled="captchaMode === 'sso' ? !/^[A-Za-z0-9]{1,12}$/.test(manualCaptcha.trim()) : !/^[一-龥]{2}$/.test(manualCaptcha.trim())">提交</button>
                         </td>
                     </tr>
                 </table>
@@ -656,6 +657,7 @@
                 records: [], // 选课成功失败记录，永久保留
                 recordIdSeq: 0, // 记录自增主键，做 v-for key
                 manualCaptcha: "",
+                captchaMode: 'course', // course | sso
                 // 计时器状态
                 timerState: 'idle',     // idle | running | paused | finished
                 timerAccumulated: 0,    // 累计毫秒（不含当前进行段）
@@ -728,7 +730,8 @@
                 },
                 submitManualCaptcha() {
                     const answer = this.manualCaptcha.trim();
-                    if (!/^[一-龥]{2}$/.test(answer)) return;
+                    const pattern = this.captchaMode === 'sso' ? /^[A-Za-z0-9]{1,12}$/ : /^[一-龥]{2}$/;
+                    if (!pattern.test(answer)) return;
                     send('manual-captcha', { answer });
                     this.manualCaptcha = '';
                 },
@@ -806,6 +809,7 @@
                     if (data.command === 'captcha-image') {
                         const captchaImage = document.getElementById('captcha-image');
                         this.imageUrl = data.image;
+                        this.captchaMode = data.mode === 'sso' ? 'sso' : 'course';
                         const captchaResult = document.getElementById('captcha-result');
                         captchaResult.innerHTML = data.result;
                         const captchaTime = document.getElementById('captcha-time');
@@ -814,11 +818,12 @@
                         } else {
                             captchaTime.innerHTML = data.process_time;
                         }
-                        if (data.result === '识别中...') {
+                        if (data.result === '识别中...' || data.mode === 'sso') {
                             this.manualCaptcha = '';
                         }
                     } else if (data.command === 'error') {
                         this.isRunning = false;
+                        this.captchaMode = 'course';
                         if (this.timerState === 'running') {
                             this.timerFinish();
                         }
@@ -826,6 +831,7 @@
                         this.scrollToTopIfAtTop();
                     } else if (data.command === 'finished' || data.command === 'Python error') {
                         this.isRunning = false;
+                        this.captchaMode = 'course';
                         // 停止时已由 stopProcess 主动 timerPause；
                         // 若此时仍是 running，说明是后端自动结束（抢课完成或出错），定格
                         if (this.timerState === 'running') {

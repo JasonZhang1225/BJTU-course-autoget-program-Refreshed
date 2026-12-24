@@ -2,28 +2,63 @@
 import asyncio
 import base64
 import html
-import io
 import json
 import os
 import re
-import signal
+import ssl
 import sys
 import time
 import traceback
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, Generator, List, Optional, Union
+from typing import Any, Dict, Generator, List, Optional, Tuple
 from urllib import parse
 
-import onnxruntime
 import requests
-import websockets
 from bs4 import BeautifulSoup
-from numpy import array, expand_dims, float32
-from PIL import Image
+from requests.adapters import HTTPAdapter
 
-onnxruntime.set_default_logger_severity(3)
 warnings.filterwarnings("ignore")
+
+MIS_HOME_URL = "https://mis.bjtu.edu.cn/home/"
+AA_MODULE_URL = "https://mis.bjtu.edu.cn/module/module/10/"
+AA_ORIGIN = "https://aa.bjtu.edu.cn/"
+SSO_ORIGIN = "https://sso.bjtu.edu.cn"
+SSO_AUTHORIZE_PREFIX = f"{SSO_ORIGIN}/o/authorize/"
+SSO_LOGIN_URL = f"{SSO_ORIGIN}/sso/login"
+SSO_CAPTCHA_URL = f"{SSO_ORIGIN}/api/captcha/getCaptcha"
+ALLOWED_LOGIN_HOSTS = ("sso.bjtu.edu.cn", "mis.bjtu.edu.cn")
+SCHOOL_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0"
+)
+MAX_LOGIN_REDIRECTS = 10
+SSO_CAPTCHA_TIMEOUT_SECONDS = 120
+MAX_SSO_CAPTCHA_ATTEMPTS = 2
+
+_SSO_ERROR_RE = re.compile(r"var\s+error\s*=\s*(\{.*?\})\s*;\s*(?:\r?\n|$)")
+_SSO_SM2_RE = re.compile(r'"sm2"\s*:\s*(\{[^{}]*\})')
+
+# GM/T 0003-2012 SM2 素域椭圆曲线参数
+_SM2_P = 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF
+_SM2_A = 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFC
+_SM2_B = 0x28E9FA9E9D9F5E344D5A9E4BCF6509A7F39789F515AB8F92DDBCBD414D940E93
+_SM2_N = 0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54123
+_SM2_GX = 0x32C4AE2C1F1981195F9904466A39C9948FE30BBFF2660BE1715A4589334C74C7
+_SM2_GY = 0xBC3736A2F4F6779C59BDCEE36B692153D0A9877CC62A474002DF32E52139F0A0
+_SM2_G = (_SM2_GX, _SM2_GY)
+
+# GM/T 0004-2012 SM3 初始向量
+_SM3_IV = (
+    0x7380166F,
+    0x4914B2B9,
+    0x172442D7,
+    0xDA8A0600,
+    0xA96F30BC,
+    0x163138AA,
+    0xE38DEE4D,
+    0xB0FB0E4E,
+)
 
 
 class LoginError(Exception):
@@ -70,49 +105,356 @@ def require_redirect_url(response: requests.Response, stage: str) -> str:
     return parse.urljoin(response.url, location)
 
 
-class DdddOcr(object):
-    def __init__(
-        self,
-        import_onnx_path: str = "",
-    ):
-        self.__graph_path = import_onnx_path
-        # fmt: off
-        self.__charset = [" ", "9", "5", "-", "7", "0", "2", "6", "1", "3", "x", "8", "=", "4", "+"]
-        # fmt: on
-        self.__resize = [-1, 64]
+class _SystemTrustHTTPAdapter(HTTPAdapter):
+    """使用系统信任库 + certifi 校验证书，解决 mis.bjtu.edu.cn 缺少中间证书的问题。"""
 
-        self.__providers = ["CPUExecutionProvider"]
-        self.__ort_session = onnxruntime.InferenceSession(
-            self.__graph_path, providers=self.__providers
+    def __init__(self, ssl_context: ssl.SSLContext, **kwargs):
+        self._ssl_context = ssl_context
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(
+            connections, maxsize, block=block, **pool_kwargs
         )
 
-    def classification(self, img):
-        if not isinstance(img, (bytes)):
-            raise TypeError("未知图片类型")
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs["ssl_context"] = self._ssl_context
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
 
-        image = Image.open(io.BytesIO(img))
-        image = image.resize(
-            (int(image.size[0] * (self.__resize[1] / image.size[1])), self.__resize[1]),
-            Image.LANCZOS,
-        ).convert("L")
 
-        image = array(image).astype(float32)
-        image = expand_dims(image, axis=0) / 255.0
-        image = (image - 0.456) / 0.224
+def _build_system_ssl_context() -> ssl.SSLContext:
+    """构建保留完整证书链与域名校验的 SSLContext。"""
+    context = ssl.create_default_context()
+    try:
+        import certifi
 
-        ort_inputs = {"input1": array([image]).astype(float32)}
-        ort_outs = self.__ort_session.run(None, ort_inputs)
-        result = []
+        context.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return context
 
-        last_item = 0
-        for item in ort_outs[0][0]:
-            if item == last_item:
-                continue
+
+def _rotl32(value: int, bits: int) -> int:
+    value &= 0xFFFFFFFF
+    return ((value << bits) | (value >> (32 - bits))) & 0xFFFFFFFF
+
+
+def sm3_digest(message: bytes) -> bytes:
+    """GM/T 0004-2012 SM3 杂凑实现（纯 Python，无第三方依赖）。"""
+    bit_length = len(message) * 8
+    padded = bytearray(message)
+    padded.append(0x80)
+    while (len(padded) % 64) != 56:
+        padded.append(0)
+    padded.extend(bit_length.to_bytes(8, "big"))
+
+    v = list(_SM3_IV)
+    for base in range(0, len(padded), 64):
+        w = [int.from_bytes(padded[base + i * 4 : base + i * 4 + 4], "big") for i in range(16)]
+        for i in range(16, 68):
+            x = w[i - 16] ^ w[i - 9] ^ _rotl32(w[i - 3], 15)
+            p1 = x ^ _rotl32(x, 15) ^ _rotl32(x, 23)
+            w.append((p1 ^ _rotl32(w[i - 13], 7) ^ w[i - 6]) & 0xFFFFFFFF)
+        w1 = [w[i] ^ w[i + 4] for i in range(64)]
+
+        a, b, c, d, e, f, g, h = v
+        for j in range(64):
+            t = 0x79CC4519 if j < 16 else 0x7A879D8A
+            ss1 = _rotl32((_rotl32(a, 12) + e + _rotl32(t, j % 32)) & 0xFFFFFFFF, 7)
+            ss2 = ss1 ^ _rotl32(a, 12)
+            if j < 16:
+                ff = a ^ b ^ c
+                gg = e ^ f ^ g
             else:
-                last_item = item
-            if item != 0:
-                result.append(self.__charset[item])
-        return "".join(result)
+                ff = (a & b) | (a & c) | (b & c)
+                gg = (e & f) | ((~e & 0xFFFFFFFF) & g)
+            tt1 = (ff + d + ss2 + w1[j]) & 0xFFFFFFFF
+            tt2 = (gg + h + ss1 + w[j]) & 0xFFFFFFFF
+            d = c
+            c = _rotl32(b, 9)
+            b = a
+            a = tt1
+            h = g
+            g = _rotl32(f, 19)
+            f = e
+            e = tt2 ^ _rotl32(tt2, 9) ^ _rotl32(tt2, 17)
+
+        v = [
+            v[0] ^ a,
+            v[1] ^ b,
+            v[2] ^ c,
+            v[3] ^ d,
+            v[4] ^ e,
+            v[5] ^ f,
+            v[6] ^ g,
+            v[7] ^ h,
+        ]
+    return b"".join(word.to_bytes(4, "big") for word in v)
+
+
+def sm2_kdf(z: bytes, length: int) -> bytes:
+    """SM2 密钥派生函数。"""
+    output = bytearray()
+    counter = 1
+    while len(output) < length:
+        output.extend(sm3_digest(z + counter.to_bytes(4, "big")))
+        counter += 1
+    return bytes(output[:length])
+
+
+def _sm2_is_on_curve(point: Optional[Tuple[int, int]]) -> bool:
+    if point is None:
+        return False
+    x, y = point
+    if not (0 <= x < _SM2_P and 0 <= y < _SM2_P):
+        return False
+    return (y * y) % _SM2_P == (x * x * x + _SM2_A * x + _SM2_B) % _SM2_P
+
+
+def _sm2_point_add(
+    p: Optional[Tuple[int, int]], q: Optional[Tuple[int, int]]
+) -> Optional[Tuple[int, int]]:
+    if p is None:
+        return q
+    if q is None:
+        return p
+    px, py = p
+    qx, qy = q
+    if px == qx:
+        if (py + qy) % _SM2_P == 0:
+            return None
+        if py == 0:
+            return None
+        lam = ((3 * px * px + _SM2_A) * pow((2 * py) % _SM2_P, -1, _SM2_P)) % _SM2_P
+    else:
+        lam = ((qy - py) * pow((qx - px) % _SM2_P, -1, _SM2_P)) % _SM2_P
+    rx = (lam * lam - px - qx) % _SM2_P
+    ry = (lam * (px - rx) - py) % _SM2_P
+    return (rx, ry)
+
+
+def _sm2_point_mul(point: Tuple[int, int], scalar: int) -> Optional[Tuple[int, int]]:
+    result: Optional[Tuple[int, int]] = None
+    addend: Optional[Tuple[int, int]] = point
+    while scalar > 0:
+        if scalar & 1:
+            result = _sm2_point_add(result, addend)
+        addend = _sm2_point_add(addend, addend)
+        scalar >>= 1
+    return result
+
+
+def encrypt_sso_password(password: str, public_key_b64: str, scalar: Optional[int] = None) -> str:
+    """按 sso.bjtu.edu.cn 的 sm-crypto 格式加密密码：C1C3C2、无 04 前缀、整体 Base64。"""
+    key = base64.b64decode(public_key_b64.strip())
+    if len(key) != 65 or key[0] != 0x04:
+        raise ValueError("不支持的 SM2 公钥格式")
+    public_point = (int.from_bytes(key[1:33], "big"), int.from_bytes(key[33:65], "big"))
+    if not _sm2_is_on_curve(public_point):
+        raise ValueError("SM2 公钥不在曲线上")
+
+    message = password.encode("utf-8")
+    for _ in range(8):
+        if scalar is not None:
+            k = scalar
+            if not (0 < k < _SM2_N):
+                raise ValueError("SM2 随机数超出范围")
+        else:
+            k = int.from_bytes(os.urandom(32), "big")
+            if not (0 < k < _SM2_N):
+                continue
+
+        c1 = _sm2_point_mul(_SM2_G, k)
+        shared = _sm2_point_mul(public_point, k)
+        if c1 is None or shared is None:
+            if scalar is not None:
+                break
+            continue
+
+        x2 = shared[0].to_bytes(32, "big")
+        y2 = shared[1].to_bytes(32, "big")
+        mask = sm2_kdf(x2 + y2, len(message))
+        if message and not any(mask):
+            if scalar is not None:
+                break
+            continue
+
+        c2 = bytes(m ^ b for m, b in zip(message, mask))
+        c3 = sm3_digest(x2 + message + y2)
+        cipher = c1[0].to_bytes(32, "big") + c1[1].to_bytes(32, "big") + c3 + c2
+        return base64.b64encode(cipher).decode("ascii")
+
+    raise ValueError("SM2 密码加密失败")
+
+
+def matches_endpoint(url: str, expected: str) -> bool:
+    """忽略 query/fragment 和末尾斜杠比较地址是否匹配。"""
+    clean_url = (url or "").split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    clean_expected = (expected or "").split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return clean_url == clean_expected
+
+
+def resolve_login_redirect(base_url: str, location: str) -> str:
+    """校验登录重定向目标：仅允许 sso.bjtu.edu.cn / mis.bjtu.edu.cn 的 HTTPS 地址。"""
+    if not location or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in location):
+        raise LoginError("登录跳转地址非法")
+    target = parse.urljoin(base_url, location)
+    parsed = parse.urlsplit(target)
+    if (
+        parsed.scheme != "https"
+        or parsed.port not in (None, 443)
+        or parsed.hostname not in ALLOWED_LOGIN_HOSTS
+    ):
+        raise LoginError(f"登录跳转到非预期地址：{parsed.scheme}://{parsed.netloc}")
+    return target
+
+
+def parse_sso_login_page(html_text: str) -> Dict[str, Any]:
+    """解析统一身份认证 SSO 登录页中的表单字段、SM2 公钥与错误回显。"""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    form = soup.find("form", id="loginForm")
+    if form is None:
+        raise LoginError("统一身份认证页面结构异常：未找到登录表单 #loginForm")
+
+    fields: Dict[str, str] = {}
+    for inp in form.find_all("input"):
+        name = (inp.get("name") or "").strip()
+        inp_type = (inp.get("type") or "").strip().lower()
+        if name and inp_type != "checkbox":
+            fields[name] = inp.get("value") or ""
+
+    if not fields.get("flowId", "").strip():
+        raise LoginError("统一身份认证页面缺少 flowId 字段")
+    if "username" not in fields or "password" not in fields:
+        raise LoginError("统一身份认证页面缺少账号或密码字段")
+
+    sm2_public_key = ""
+    sm2_match = _SSO_SM2_RE.search(html_text or "")
+    if sm2_match:
+        try:
+            sm2_cfg = json.loads(sm2_match.group(1))
+        except ValueError:
+            sm2_cfg = None
+        if isinstance(sm2_cfg, dict) and sm2_cfg.get("enabled") is True:
+            raw_key = sm2_cfg.get("publicKey")
+            sm2_public_key = raw_key.strip() if isinstance(raw_key, str) else ""
+            if not sm2_public_key:
+                raise LoginError("统一身份认证页面缺少 SM2 公钥")
+
+    error_info: Optional[Dict[str, Any]] = None
+    error_match = _SSO_ERROR_RE.search(html_text or "")
+    if error_match:
+        try:
+            err_json = json.loads(error_match.group(1))
+        except ValueError:
+            err_json = None
+        if isinstance(err_json, dict) and err_json.get("code") is not None:
+            try:
+                code = int(err_json["code"])
+            except (TypeError, ValueError):
+                code = None
+            if code is not None:
+                data = err_json.get("data")
+                captcha_type = (
+                    data.get("captchaType") if isinstance(data, dict) else None
+                )
+                if not isinstance(captcha_type, str):
+                    captcha_type = None
+                msg = err_json.get("msg")
+                message = msg.strip() if isinstance(msg, str) else ""
+                error_info = {
+                    "code": code,
+                    "message": message,
+                    "captcha_type": captcha_type,
+                    "requires_captcha": (41100 <= code <= 41199) or bool(captcha_type),
+                    "wrong_credentials": code == 40400,
+                }
+
+    return {
+        "fields": fields,
+        "sm2_public_key": sm2_public_key,
+        "error": error_info,
+    }
+
+
+def parse_sso_captcha_response(body_text: str) -> Tuple[str, str]:
+    """解析 /api/captcha/getCaptcha 返回，返回 (captcha_id, data_uri)。"""
+    try:
+        payload = json.loads(body_text or "")
+    except ValueError as e:
+        raise LoginError(f"登录验证码响应解析失败：{e}")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise LoginError("登录验证码响应缺少 data 字段")
+    captcha_id = data.get("captchaId")
+    captcha_img = data.get("captchaImg")
+    if not isinstance(captcha_id, str) or not captcha_id.strip():
+        raise LoginError("登录验证码响应缺少 captchaId")
+    if not isinstance(captcha_img, str) or not captcha_img.strip():
+        raise LoginError("登录验证码响应缺少 captchaImg")
+
+    raw_img = captcha_img.strip()
+    if "base64," in raw_img:
+        b64 = raw_img.split("base64,", 1)[1].strip()
+    else:
+        b64 = raw_img
+    try:
+        img_bytes = base64.b64decode(b64, validate=False)
+    except ValueError as e:
+        raise LoginError(f"登录验证码图片解码失败：{e}")
+    if not img_bytes:
+        raise LoginError("登录验证码图片为空")
+
+    if raw_img.startswith("data:image/"):
+        data_uri = raw_img
+    elif img_bytes.startswith(b"\xff\xd8"):
+        data_uri = f"data:image/jpeg;base64,{b64}"
+    elif img_bytes.startswith(b"GIF"):
+        data_uri = f"data:image/gif;base64,{b64}"
+    else:
+        data_uri = f"data:image/png;base64,{b64}"
+    return captcha_id.strip(), data_uri
+
+
+def parse_mis_username(html_text: str) -> Optional[str]:
+    """从 MIS 首页提取用户姓名（与 KMP 的 parseMisStudentProfile 选择器一致）。"""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    node = soup.select_one(".name_right > h3 > a")
+    if node is None:
+        return None
+    raw_name = node.get_text(strip=True)
+    if not raw_name:
+        return None
+    return raw_name.split("，", 1)[0].split(",", 1)[0].strip() or None
+
+
+def parse_academic_redirect_url(html_text: str) -> Optional[str]:
+    """从 MIS 教务模块页提取跳转到教务系统的 form#redirect action。"""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    form = soup.find("form", id="redirect")
+    if form is not None:
+        action = (form.get("action") or "").strip()
+        if action:
+            return html.unescape(action)
+    match = re.search(
+        r'<form[^>]*action=["\'](https://aa\.bjtu\.edu\.cn/[^"\']*)["\']',
+        html_text or "",
+        re.IGNORECASE,
+    )
+    if match:
+        return html.unescape(match.group(1).strip())
+    return None
+
+
+def _looks_like_login_redirect(url: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:sso\.bjtu\.edu\.cn|cas\.bjtu\.edu\.cn|/(?:auth|login|sso)(?:/|$))",
+            url or "",
+            re.IGNORECASE,
+        )
+    )
 
 
 def qwen_ocr(img: bytes, api_key: str, base_url: str) -> dict:
@@ -192,8 +534,8 @@ class CourseConfig:
     course_list: List[str]
     username: str
     password: str
-    model_path: str
     course_type: str
+    model_path: str = ""
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CourseConfig":
@@ -205,7 +547,6 @@ class CourseConfig:
             "monitorOnly",
             "username",
             "password",
-            "modelPath",
             "courseType",
         ]:
             if key not in data:
@@ -222,8 +563,8 @@ class CourseConfig:
             monitor_only=data["monitorOnly"],
             username=data["username"],
             password=data["password"],
-            model_path=data["modelPath"],
             course_type=data["courseType"],
+            model_path=data.get("modelPath", ""),
         )
 
 
@@ -231,53 +572,161 @@ class CourseGrabber:
     """抢课核心类"""
 
     BASE_HEADERS = {
-        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "user-agent": SCHOOL_USER_AGENT,
     }
 
     def __init__(self, config: CourseConfig):
         self.config = config
-        self.session: requests.Session = None
+        self.session: requests.Session = requests.Session()
+        self.session.mount(
+            "https://", _SystemTrustHTTPAdapter(_build_system_ssl_context())
+        )
         self.running = True
         self.username = None
-        self.ocr = DdddOcr(
-            import_onnx_path=self.config.model_path,
-        )
         self.cookie = None
-        self.session = requests.Session()
         self.last_quotas: Dict[str, int] = {}
         self.manual_captcha_queue: asyncio.Queue = asyncio.Queue()
+        self.captcha_mode: str = "course"
+        self.sso_captcha_required: bool = False
+
+    def _clear_manual_captcha_queue(self) -> None:
+        while not self.manual_captcha_queue.empty():
+            try:
+                self.manual_captcha_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _wait_for_sso_captcha(
+        self, emit, captcha_data_uri: str, prompt_text: str
+    ) -> str:
+        self._clear_manual_captcha_queue()
+        self.captcha_mode = "sso"
+        try:
+            await emit(
+                {
+                    "command": "captcha-image",
+                    "image": captcha_data_uri,
+                    "result": "请输入登录验证码",
+                    "process_time": "",
+                    "mode": "sso",
+                }
+            )
+            await emit({"command": "登录", "std": prompt_text})
+            try:
+                answer = await asyncio.wait_for(
+                    self.manual_captcha_queue.get(),
+                    timeout=SSO_CAPTCHA_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                raise LoginError("等待输入登录验证码超时，请重新点击开始登录")
+            return answer.strip()
+        finally:
+            self.captcha_mode = "course"
 
     async def login(self, send) -> bool:
-        """登录获取会话。send 是一个 async 回调，用于把消息发给前端。
-        不用 async generator，避免耗尽/清理时在某些环境下卡死。"""
+        """通过统一身份认证（SSO OAuth 授权码 + SM2）登录 MIS 并关联教务系统。"""
+
         async def emit(msg):
             await send(msg)
+
         try:
+            if not self.config.username.strip() or not self.config.password:
+                raise LoginError("账号或密码不能为空")
+
             self.session.headers.update(self.BASE_HEADERS)
 
-            await emit({"command": "登录", "std": "正在获取验证码..."})
-            response = await asyncio.to_thread(self._get_initial_page, self.session)
+            await emit({"command": "登录", "std": "正在访问统一身份认证..."})
+            captcha_attempts = 0
+            authenticated = False
+            mis_home_html = ""
 
-            login_info = await asyncio.to_thread(
-                self._extract_login_info, response.text
+            while not authenticated:
+                response = await asyncio.to_thread(self._get_initial_page, self.session)
+                if matches_endpoint(response.url, MIS_HOME_URL):
+                    mis_home_html = response.text
+                    authenticated = True
+                    break
+
+                if not response.url.startswith(SSO_AUTHORIZE_PREFIX):
+                    raise LoginError(
+                        f"未进入预期统一身份认证页面（HTTP {response.status_code}, URL={response.url}）"
+                    )
+
+                login_page_url = response.url
+                login_info = await asyncio.to_thread(
+                    self._extract_login_info, response.text
+                )
+                page_error = login_info.get("error")
+                if page_error and page_error["requires_captcha"]:
+                    self.sso_captcha_required = True
+
+                captcha_id = ""
+                captcha_answer = ""
+                if self.sso_captcha_required:
+                    captcha_attempts += 1
+                    if captcha_attempts > MAX_SSO_CAPTCHA_ATTEMPTS:
+                        raise LoginError("登录验证码错误次数过多，请重新点击开始登录")
+                    captcha_id, captcha_data_uri = await asyncio.to_thread(
+                        self._fetch_sso_captcha, self.session, login_page_url
+                    )
+                    prompt = (
+                        "统一身份认证要求输入字母数字验证码，请在右侧输入框填写后点击提交"
+                        if captcha_attempts == 1
+                        else "登录验证码未通过，已刷新，请重新输入右侧验证码"
+                    )
+                    captcha_answer = await self._wait_for_sso_captcha(
+                        emit, captcha_data_uri, prompt
+                    )
+
+                await emit({"command": "登录", "std": "正在登录统一身份认证..."})
+                landing = await asyncio.to_thread(
+                    self._do_login,
+                    self.session,
+                    login_page_url,
+                    login_info,
+                    captcha_id,
+                    captcha_answer,
+                )
+
+                if 500 <= landing.status_code <= 599:
+                    raise LoginError(
+                        f"统一身份认证服务异常（HTTP {landing.status_code}）"
+                    )
+
+                if landing.url.startswith(SSO_ORIGIN):
+                    retry_for_captcha = self._handle_sso_login_error(landing)
+                    if retry_for_captcha:
+                        self.sso_captcha_required = True
+                        if captcha_attempts >= MAX_SSO_CAPTCHA_ATTEMPTS:
+                            raise LoginError("登录验证码错误，请重新点击开始登录")
+                        continue
+
+                if not matches_endpoint(landing.url, MIS_HOME_URL):
+                    # 授权码回调偶尔因 state 过期再走一遍 nsso；只要 SSO 会话已建立，再取一次首页即可落地。
+                    landing = await asyncio.to_thread(
+                        self._get_initial_page, self.session
+                    )
+                if not matches_endpoint(landing.url, MIS_HOME_URL):
+                    raise LoginError(
+                        f"登录后未进入 MIS 首页（HTTP {landing.status_code}, URL={landing.url}）"
+                    )
+                if not (200 <= landing.status_code <= 299):
+                    raise LoginError(
+                        f"MIS 首页返回异常状态（HTTP {landing.status_code}）"
+                    )
+
+                self.sso_captcha_required = False
+                mis_home_html = landing.text
+                authenticated = True
+
+            await emit({"command": "登录", "std": "正在进入教务系统..."})
+            await asyncio.to_thread(self._handle_redirects, self.session)
+
+            self.username = await asyncio.to_thread(
+                self._get_username, self.session, mis_home_html
             )
-
-            captcha_result = await asyncio.to_thread(
-                self._handle_captcha, self.session, login_info["captcha_id"]
-            )
-            await emit(captcha_result)
-
-            await emit({"command": "登录", "std": "正在登录..."})
-            response = await asyncio.to_thread(
-                self._do_login, self.session, login_info, captcha_result["result"]
-            )
-
-            await emit({"command": "登录", "std": "正在获取用户信息..."})
-            await asyncio.to_thread(self._handle_redirects, self.session, response)
-
-            self.username = await asyncio.to_thread(self._get_username, self.session)
             await emit({"command": "登录", "std": f"{self.username}, 登录成功!"})
             self.cookie = self.session.cookies.get_dict()
             await emit({"command": "登录", "std": "登录成功"})
@@ -306,131 +755,203 @@ class CourseGrabber:
             })
             return False
 
+    def _follow_login_redirects(
+        self,
+        session: requests.Session,
+        start_url: str,
+        referer: Optional[str] = None,
+    ) -> requests.Response:
+        """在 sso.bjtu.edu.cn / mis.bjtu.edu.cn HTTPS 白名单内手动跟随 GET 重定向。"""
+        url = start_url
+        current_referer = referer
+        for _ in range(MAX_LOGIN_REDIRECTS):
+            headers = {"Referer": current_referer} if current_referer else None
+            response = session.get(url, headers=headers, allow_redirects=False)
+            if 500 <= response.status_code <= 599:
+                raise LoginError(f"统一身份认证服务异常（HTTP {response.status_code}）")
+            if 300 <= response.status_code <= 399:
+                location = response.headers.get("Location")
+                if not location:
+                    raise LoginError(
+                        f"登录跳转失败：服务器未返回 Location（HTTP {response.status_code}）"
+                    )
+                next_url = resolve_login_redirect(response.url, location)
+                current_referer = response.url
+                url = next_url
+                continue
+            return response
+        raise LoginError("统一身份认证重定向次数过多")
+
     def _get_initial_page(self, session: requests.Session) -> requests.Response:
-        """获取初始登录页面"""
-        response = session.get(
-            "https://mis.bjtu.edu.cn/auth/sso/?next=/", allow_redirects=False
+        """访问 MIS 首页，跟随跳转进入 SSO 授权页（或复用已有 MIS/SSO 会话）。"""
+        return self._follow_login_redirects(
+            session, MIS_HOME_URL, referer=MIS_HOME_URL
         )
-        url = require_redirect_url(response, "获取统一认证入口")
-        response = session.get(url, allow_redirects=False)
-        url = require_redirect_url(response, "获取 CAS 登录页")
-        return session.get(url, allow_redirects=False)
 
-    def _extract_login_info(self, text: str) -> Dict[str, str]:
-        """提取登录所需信息"""
-        soup = BeautifulSoup(text, "html.parser")
-        captcha_img = soup.find("img", class_="captcha")
-        captcha_id = captcha_img["src"].split("/")[-2]
-        csrf_input = soup.find("input", {"name": "csrfmiddlewaretoken"})
-        csrfmiddlewaretoken = csrf_input["value"]
+    def _extract_login_info(self, text: str) -> Dict[str, Any]:
+        """提取 SSO 登录页表单字段、SM2 公钥与错误回显。"""
+        return parse_sso_login_page(text)
 
-        next_input = soup.find("input", {"name": "next"})
-        next_url = next_input["value"].replace("&amp;", "&")
+    def _fetch_sso_captcha(
+        self, session: requests.Session, login_page_url: str
+    ) -> Tuple[str, str]:
+        """向 SSO 申请字母数字登录验证码图片。"""
+        rnd = int.from_bytes(os.urandom(6), "big") / float(1 << 48)
+        response = session.post(
+            f"{SSO_CAPTCHA_URL}?rnd={rnd}",
+            headers={
+                "Referer": login_page_url,
+                "Origin": SSO_ORIGIN,
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            },
+            data=b"",
+            allow_redirects=False,
+        )
+        if not (200 <= response.status_code <= 299):
+            raise LoginError(f"获取登录验证码失败（HTTP {response.status_code}）")
+        return parse_sso_captcha_response(response.text)
 
-        return {
-            "captcha_id": captcha_id,
-            "csrfmiddlewaretoken": csrfmiddlewaretoken,
-            "next_url": next_url,
-        }
-
-    def _handle_captcha(
-        self, session: requests.Session, captcha_id: str
-    ) -> Dict[str, str]:
-        """处理验证码"""
-        captcha_img_url = f"https://cas.bjtu.edu.cn/image/{captcha_id}"
-        captcha_img = session.get(captcha_img_url).content
-
+    def _handle_sso_login_error(self, response: requests.Response) -> bool:
+        """解析 SSO 失败回显页。返回 True 表示需要验证码并重试，否则直接抛出 LoginError。"""
+        error_info = None
         try:
-            start_time = time.time()
-            expression = self.ocr.classification(captcha_img)
+            parsed = parse_sso_login_page(response.text)
+            error_info = parsed.get("error")
+        except LoginError:
+            error_info = None
 
-            expression = (
-                expression.replace("x", "*")  # 将乘号x转换为*
-                .replace("×", "*")  # 处理全角乘号
-                .replace("=", "")  # 移除等号
-                .strip()  # 移除空白
-            )
+        if error_info:
+            if error_info["requires_captcha"]:
+                return True
+            if error_info["wrong_credentials"]:
+                raise LoginError(error_info["message"] or "账号或密码错误")
+            if error_info["message"]:
+                raise LoginError(error_info["message"])
 
-            result = eval(expression, {"__builtins__": {}}, {})
-
-            # 确保结果为整数
-            if isinstance(result, float):
-                result = int(result)
-            process_time = round((time.time() - start_time) * 1000)
-
-            return {
-                "command": "captcha-image",
-                "image": "data:image/png;base64,"
-                + base64.b64encode(captcha_img).decode(),
-                "result": result,
-                "process_time": f"{process_time}ms",
-            }
-        except Exception as e:
-            raise Exception(f"验证码计算失败: {str(e)}")
+        reason = extract_login_failure_reason(response.text)
+        if reason:
+            raise LoginError(reason)
+        raise LoginError(f"统一身份认证未通过（HTTP {response.status_code}）")
 
     def _do_login(
-        self, session: requests.Session, login_info: Dict[str, str], captcha_result: str
+        self,
+        session: requests.Session,
+        login_page_url: str,
+        login_info: Dict[str, Any],
+        captcha_id: str = "",
+        captcha_answer: str = "",
     ) -> requests.Response:
-        """执行登录请求"""
-        url = f"https://cas.bjtu.edu.cn/auth/login/?next={login_info['next_url']}"
-        payload = {
-            "next": login_info["next_url"],
-            "csrfmiddlewaretoken": login_info["csrfmiddlewaretoken"],
-            "loginname": self.config.username,
-            "password": self.config.password,
-            "captcha_0": login_info["captcha_id"],
-            "captcha_1": captcha_result,
-        }
+        """执行 SSO 登录提交（SM2 加密密码，手动校验并跟随授权回调重定向）。"""
+        sm2_public_key = login_info.get("sm2_public_key", "")
+        if sm2_public_key:
+            try:
+                password_value = encrypt_sso_password(
+                    self.config.password, sm2_public_key
+                )
+            except ValueError as e:
+                raise LoginError(f"密码加密失败：{e}")
+        else:
+            password_value = self.config.password
 
-        session.headers.update(
-            {
-                "authority": "cas.bjtu.edu.cn",
-                "content-type": "application/x-www-form-urlencoded",
-                "origin": "https://cas.bjtu.edu.cn",
-                "referer": f"https://cas.bjtu.edu.cn/auth/login/?next={parse.quote(login_info['next_url'])}",
-            }
-        )
-
-        return session.post(url, data=payload, allow_redirects=False)
-
-    def _handle_redirects(self, session: requests.Session, response: requests.Response):
-        """处理登录后的重定向"""
-        url = require_redirect_url(response, "登录")
-        response = session.get(url, allow_redirects=False)
-
-        session.headers.update({"authority": "mis.bjtu.edu.cn"})
-        url = require_redirect_url(response, "MIS 单点登录")
-        session.get(url, allow_redirects=False)
-
-        response = session.get("https://mis.bjtu.edu.cn/module/module/10/")
-        forms = re.findall(r"<form action=\"(.*?)\"", response.text)
-        if not forms:
-            snippet = response.text[:300]
-            raise LoginError(
-                f"登录后重定向失败：在 mis.bjtu.edu.cn/module/module/10/ 页面未找到 <form> "
-                f"(HTTP {response.status_code})，可能未真正登录成功。页面片段: {snippet!r}"
+        payload = dict(login_info["fields"])
+        payload["username"] = self.config.username
+        payload["password"] = password_value
+        payload["loginType"] = "username_password"
+        payload["captcha"] = (
+            json.dumps(
+                {
+                    "captchaId": captcha_id,
+                    "captchaValue": captcha_answer.strip(),
+                },
+                separators=(",", ":"),
             )
-        url = forms[0]
-
-        session.headers.update(
-            {
-                "authority": "aa.bjtu.edu.cn",
-                "referer": "https://mis.bjtu.edu.cn/",
-            }
+            if captcha_id
+            else ""
         )
-        session.get(url, allow_redirects=False)
 
-    def _get_username(self, session: requests.Session) -> str:
-        """获取用户名（仅用于日志展示，失败不应阻断登录/抢课主流程）"""
+        submitted = session.post(
+            SSO_LOGIN_URL,
+            data=payload,
+            headers={
+                "Referer": login_page_url,
+                "Origin": SSO_ORIGIN,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            allow_redirects=False,
+        )
+        if 500 <= submitted.status_code <= 599:
+            raise LoginError(f"统一身份认证服务异常（HTTP {submitted.status_code}）")
+        if 300 <= submitted.status_code <= 399:
+            location = submitted.headers.get("Location")
+            if not location:
+                raise LoginError(
+                    f"登录跳转失败：服务器未返回 Location（HTTP {submitted.status_code}）"
+                )
+            target = resolve_login_redirect(SSO_LOGIN_URL, location)
+            return self._follow_login_redirects(
+                session, target, referer=login_page_url
+            )
+        return submitted
+
+    def _handle_redirects(self, session: requests.Session):
+        """通过 MIS 教务模块（module/10）建立教务系统 aa.bjtu.edu.cn 会话。"""
+        module_resp = session.get(
+            AA_MODULE_URL,
+            headers={"Referer": MIS_HOME_URL},
+            allow_redirects=True,
+        )
+        if (
+            200 <= module_resp.status_code <= 299
+            and module_resp.url.startswith(AA_ORIGIN)
+            and not _looks_like_login_redirect(module_resp.url)
+        ):
+            return
+
+        action = parse_academic_redirect_url(module_resp.text)
+        if not action:
+            snippet = module_resp.text[:300]
+            raise LoginError(
+                f"登录后重定向失败：在 mis.bjtu.edu.cn/module/module/10/ 页面未找到教务跳转表单 "
+                f"(HTTP {module_resp.status_code}, URL={module_resp.url})，可能未真正登录成功。"
+                f"页面片段: {snippet!r}"
+            )
+
+        target_url = parse.urljoin(module_resp.url, action)
+        if "?" not in target_url:
+            target_url = f"{target_url}?"
+        if not target_url.startswith(AA_ORIGIN):
+            raise LoginError(f"教务跳转地址异常：{target_url}")
+
+        landed = session.get(
+            target_url,
+            headers={"Referer": AA_MODULE_URL},
+            allow_redirects=True,
+        )
+        if (
+            not (200 <= landed.status_code <= 299)
+            or not landed.url.startswith(AA_ORIGIN)
+            or _looks_like_login_redirect(landed.url)
+        ):
+            raise LoginError(
+                f"进入教务系统失败（HTTP {landed.status_code}, URL={landed.url}）"
+            )
+
+    def _get_username(
+        self, session: requests.Session, mis_home_html: str = ""
+    ) -> str:
+        """获取用户名（优先从 MIS 首页解析，失败回退教务页面或占位符）。"""
+        mis_name = parse_mis_username(mis_home_html)
+        if mis_name:
+            return mis_name
         url = "https://aa.bjtu.edu.cn/schoolcensus/schoolcensus/stucensuscard/"
-        session.headers.update(
-            {
-                "authority": "aa.bjtu.edu.cn",
-                "referer": "https://aa.bjtu.edu.cn/notice/item/",
-            }
-        )
         try:
-            response = session.get(url, timeout=10)
+            response = session.get(
+                url,
+                headers={"Referer": "https://aa.bjtu.edu.cn/notice/item/"},
+                timeout=10,
+            )
             matches = re.findall("<small>欢迎您，</small>(.*)\n", response.text)
             if matches:
                 return matches[0]
@@ -944,18 +1465,26 @@ class WebSocketServer:
             async for message in websocket:
                 input_data = json.loads(message)
                 if input_data.get("command") == "stop":
-                    if client_id in self.grabbers:
-                        self.grabbers[client_id].stop()
+                    grabber = self.grabbers.get(client_id)
+                    if grabber is not None:
+                        grabber.stop()
+                        if grabber.captcha_mode == "sso" and client_id in self.grab_course_tasks:
+                            self.grab_course_tasks[client_id].cancel()
                     await websocket.send(
                         json.dumps({"command": "finished", "std": "任务已停止"})
                     )
                 elif input_data.get("command") == "manual-captcha":
-                    # 手动输入验证码——放入队列供抢课线程竞速使用
+                    # 手动输入验证码——根据当前阶段校验登录字母数字码或选课两汉字
                     answer = input_data.get("answer", "").strip()
-                    if client_id in self.grabbers and re.match(
-                        r"^[一-龥]{2}$", answer
-                    ):
-                        self.grabbers[client_id].manual_captcha_queue.put_nowait(answer)
+                    grabber = self.grabbers.get(client_id)
+                    if grabber is not None:
+                        pattern = (
+                            r"[A-Za-z0-9]{1,12}"
+                            if grabber.captcha_mode == "sso"
+                            else r"[一-龥]{2}"
+                        )
+                        if re.fullmatch(pattern, answer):
+                            grabber.manual_captcha_queue.put_nowait(answer)
                 else:
                     if client_id in self.grab_course_tasks:
                         self.grab_course_tasks[client_id].cancel()

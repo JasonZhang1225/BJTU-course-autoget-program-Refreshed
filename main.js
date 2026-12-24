@@ -20,6 +20,7 @@ if (isMac) {
   stubPath = stubPath.replace('app.asar', 'app.asar.unpacked');
 } else {
   exePath = exePath.replace('app.asar', 'app.asar.unpacked');
+  stubPath = stubPath.replace('app.asar', 'app.asar.unpacked');
 }
 pythonPath = pythonPath.replace('app.asar', 'app.asar.unpacked');
 modelPath = modelPath.replace('app.asar', 'app.asar.unpacked');
@@ -44,11 +45,13 @@ function createWindow() {
   // mainWindow.webContents.openDevTools();
   console.log('exePath:', exePath);
 
-  const stubOrExePath = isMac ? stubPath : exePath;
-  if (fs.existsSync(stubOrExePath) && fs.existsSync(modelPath) && fs.existsSync(pythonPath)) {
-    console.log(`${isMac ? 'stub' : 'exe'} 文件存在`);
+  const hasRunner = isMac
+    ? fs.existsSync(stubPath)
+    : fs.existsSync(exePath) || fs.existsSync(stubPath);
+  if (hasRunner && fs.existsSync(pythonPath)) {
+    console.log(`${isMac ? 'stub' : (fs.existsSync(exePath) ? 'exe' : 'python stub')} 文件存在`);
   } else {
-    dialog.showErrorBox('错误', `${stubOrExePath}, 文件不存在`);
+    dialog.showErrorBox('错误', `${isMac ? stubPath : exePath} 或 ${pythonPath}, 文件不存在`);
     app.quit();
   }
 
@@ -182,7 +185,18 @@ ipcMain.handle("start-server", async (event) => {
           }
           return spawn("python3", [stubPath, pythonPath]);
         })()
-      : spawn(exePath, [pythonPath]);
+      : (() => {
+          if (fs.existsSync(exePath)) {
+            return spawn(exePath, [pythonPath]);
+          }
+          return spawn("python", ["-u", stubPath, pythonPath], {
+            env: {
+              ...process.env,
+              PYTHONIOENCODING: "utf-8",
+              PYTHONUTF8: "1",
+            },
+          });
+        })();
 
     console.log(pythonProcess.pid)
     pythonProcess.stdout.on("data", (data) => {
